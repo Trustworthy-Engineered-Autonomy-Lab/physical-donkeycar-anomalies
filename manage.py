@@ -49,6 +49,7 @@ from donkeycar.parts.transform import Lambda
 from donkeycar.parts.pipe import Pipe
 from donkeycar.utils import *
 from donkeycar.parts.run_logger import RunLogger
+from donkeycar.parts.bicycle_predictor import BicycleNextStatePredictor
 
 
 
@@ -565,6 +566,18 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
     
     # new part for csv output of specific values
     if log_dir:
+        # Predict the next physical simulator state for logging only. These
+        # outputs are not connected to the controller or simulator inputs.
+        V.add(
+            BicycleNextStatePredictor(dt=1.0 / cfg.DRIVE_LOOP_HZ),
+            inputs=['pos/pos_x', 'pos/pos_z', 'yaw', 'pos/speed',
+                    'sim/steering_delayed', 'accel/accel_z', 'sim/time'],
+            outputs=['bicycle/pred_next_pos_x',
+                     'bicycle/pred_next_pos_z',
+                     'bicycle/pred_next_yaw',
+                     'bicycle/pred_next_speed',
+                     'bicycle/prediction_dt'])
+
         summary_path = os.path.join(os.path.dirname(log_dir), 'summary.csv')
         run_logger = RunLogger(log_dir=runs_dir + f'/{run_id}', summary_path=summary_path,
                                run_id=run_id, anomaly_type=anomaly_type,
@@ -580,6 +593,9 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
                     'pos/pos_x', 'pos/pos_z',
                     'gyro/gyro_y', 'pos/speed', 'pos/cte',
                     'accel/accel_x', 'accel/accel_z', 'yaw', 'pitch', 'roll',
+                    'bicycle/pred_next_pos_x', 'bicycle/pred_next_pos_z',
+                    'bicycle/pred_next_yaw', 'bicycle/pred_next_speed',
+                    'bicycle/prediction_dt',
                     'gym/hit'],
             outputs=[])
         if gym:

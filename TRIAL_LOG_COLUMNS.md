@@ -38,6 +38,11 @@ Each row represents one vehicle loop/frame.
 | `yaw` | Car yaw angle from simulator orientation telemetry, in degrees. |
 | `pitch` | Car pitch angle from simulator orientation telemetry, in degrees. |
 | `roll` | Car roll angle from simulator orientation telemetry, in degrees. |
+| `pred_next_pos_x` | Bicycle-model prediction of the car's X position one vehicle-loop timestep after this row. Blank during startup telemetry. |
+| `pred_next_pos_z` | Bicycle-model prediction of the car's Z position one vehicle-loop timestep after this row. Blank during startup telemetry. |
+| `pred_next_yaw` | Bicycle-model prediction of the car's Unity yaw one vehicle-loop timestep after this row, in degrees wrapped to `[0, 360)`. Blank during startup telemetry. |
+| `pred_next_speed` | Bicycle-model prediction of vehicle speed one vehicle-loop timestep after this row. It assumes the row's measured forward acceleration remains constant for that timestep. Blank during startup telemetry. |
+| `prediction_dt` | Prediction horizon in seconds. It is `1 / DRIVE_LOOP_HZ` and is normally `0.05` seconds at the current 20 Hz setting. |
 | `anomaly_param` | Set-like string naming the anomaly type(s) active for this run, for example `{cam_pitch}` or `{noise}`. `{}` means no anomaly type was recorded. |
 | `anomaly_intensity` | Set-like string containing the intensity value(s) corresponding to `anomaly_param`, for example `{-15.0}`. `{}` means no matching intensity was recorded. |
 | `crashed` | Crash marker for this row. Values are `0` for normal rows and `1` on the last row if the run outcome is `CRASH`. A crash is recorded after sustained simulator contact lasts at least the configured timeout. |
@@ -69,5 +74,6 @@ Each row represents one vehicle loop/frame.
 ## Notes
 
 - Position and orientation values come from Unity simulator telemetry. Unity uses X/Y/Z coordinates; this project logs X and Z for ground-plane motion.
+- Each row's `pred_next_*` fields predict one vehicle-loop timestep beyond that row. When evaluating the predictions, compare against the next row with a greater `sim_time`, because the asynchronous vehicle and simulator loops can produce repeated simulator timestamps.
 - `hit`/`contact` are used internally to decide whether the run crashed, but the detailed CSV stores only the final `crashed` marker.
 - The detailed image path columns are generated labels. They do not guarantee that a corresponding image file exists unless the image-saving code for that run also wrote those files.
