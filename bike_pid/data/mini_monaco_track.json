@@ -1,0 +1,15 @@
+{
+  "name": "donkey-minimonaco-track-v0",
+  "source_scene": "donkey-unity-sim/sdsim/Assets/Scenes/mini_monaco.unity",
+  "control_points_file": "mini_monaco_bezier.csv",
+  "closed": true,
+  "scene_scale": 6.5,
+  "path_creator_local_position_xz": [-0.24987087, -0.1518895],
+  "path_creator_local_scale": [0.75, 1.0, 0.75],
+  "telemetry_position_divisor": 8.0,
+  "path_manager_precision": 3.0,
+  "invert_nodes": true,
+  "start_marker_local_xz": [2.16, -10.49],
+  "bezier_subdivisions_per_segment": 2000,
+  "expected_final_nodes": 304
+}

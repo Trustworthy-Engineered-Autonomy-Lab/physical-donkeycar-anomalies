@@ -3,10 +3,11 @@
 Scripts to drive a donkey 2 car
 
 Usage:
-    trials.py (run_trials) [--model=<model>] [--js] [--type=(linear|categorical)] [--camera=(single|stereo)] [--meta=<key:value> ...] [--myconfig=<filename>] [--random_start] [--trials=<trials>] [--trial_name=<trial_name>]
+    trials.py (run_trials) [--controller=<controller>] [--model=<model>] [--js] [--type=(linear|categorical)] [--camera=(single|stereo)] [--meta=<key:value> ...] [--myconfig=<filename>] [--random_start] [--trials=<trials>] [--trial_name=<trial_name>]
 
 Options:
     --trials=100            Number of trials to run
+    --controller=<controller>  Autonomous controller: vision or pid. [default: vision]
     --random_start          Start at from a random position on the track.
     -h --help               Show this screen.
     --js                    Use physical joystick.
@@ -60,6 +61,11 @@ if __name__ == '__main__':
     cfg = load_config(myconfig=args['--myconfig'])
 
     if args['run_trials']:
+        controller_type = (args['--controller'] or 'vision').lower()
+        if controller_type not in ('vision', 'pid'):
+            raise ValueError(
+                f"Unknown controller '{controller_type}'; expected vision or pid"
+            )
         model_type = args['--type']
         camera_type = args['--camera']
         iterations = int(args['--trials'])
@@ -106,6 +112,7 @@ if __name__ == '__main__':
                 model_type=model_type, camera_type=camera_type,
                 meta=meta_list, folder_name=session_dir + '/', log_dir=log_dir,
                 run_id=i, anomaly_type=anomaly_type,
-                intensity_param=intensity_param, anomaly_flag=anomaly_flag, runs_dir=runs_dir) 
+                intensity_param=intensity_param, anomaly_flag=anomaly_flag,
+                runs_dir=runs_dir, controller_type=controller_type) 
     
     

@@ -3,10 +3,11 @@
 Scripts to drive a donkey 2 car
 
 Usage:
-    manage.py (drive) [--model=<model>] [--js] [--type=(linear|categorical)] [--camera=(single|stereo)] [--meta=<key:value> ...] [--myconfig=<filename>] [--random_start]
+    manage.py (drive) [--controller=<controller>] [--model=<model>] [--js] [--type=(linear|categorical)] [--camera=(single|stereo)] [--meta=<key:value> ...] [--myconfig=<filename>] [--random_start]
     manage.py (train) [--tubs=tubs] (--model=<model>) [--type=(linear|inferred|tensorrt_linear|tflite_linear)]
 
 Options:
+    --controller=<controller>  Autonomous controller: vision or pid. [default: vision]
     --random_start          Start at from a random position on the track.
     -h --help               Show this screen.
     --js                    Use physical joystick.
@@ -33,7 +34,7 @@ except:
 import donkeycar as dk
 from donkeycar.config import load_config
 from donkeycar.vehicle import Vehicle
-from donkeycar.parts.transform import TriggeredCallback, DelayedTrigger
+from donkeycar.parts.transform import TriggeredCallback, DelayedTrigger, PIDController
 from donkeycar.parts.tub_v2 import TubWriter
 from donkeycar.parts.datastore import TubHandler
 from donkeycar.parts.controller import LocalWebController, WebFpv, JoystickController
@@ -55,9 +56,28 @@ from donkeycar.parts.run_logger import RunLogger
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
+
+class SimulatorCTEPID:
+    """Drive from DonkeySim's ground-truth cross-track error."""
+
+    def __init__(self, cfg):
+        self.pid = PIDController(p=cfg.PID_P, i=cfg.PID_I, d=cfg.PID_D)
+        self.throttle = cfg.PID_THROTTLE
+
+    def run(self, simulator_cte):
+        if simulator_cte is None:
+            return 0.0, 0.0
+
+        # Unity's CTE sign is opposite the controller convention, and its
+        # position coordinates are eight times the scale used by this project.
+        path_follow_cte = -float(simulator_cte) / 8.0
+        return self.pid.run(path_follow_cte), self.throttle
+
+
 def drive(cfg, model_path=None, use_joystick=False, model_type=None,
           camera_type='single', meta=[], folder_name='', log_dir=None,
-          run_id=0, anomaly_type='normal', intensity_param=0.0, anomaly_flag=0, runs_dir=None):
+          run_id=0, anomaly_type='normal', intensity_param=0.0, anomaly_flag=0,
+          runs_dir=None, controller_type='vision'):
     """
     Construct a working robotic vehicle from many parts. Each part runs as a
     job in the Vehicle loop, calling either it's run or run_threaded method
@@ -67,7 +87,20 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
     and inputs. The framework handles passing named outputs to parts
     requesting the same named input.
     """
-    logger.info(f'PID: {os.getpid()}')
+    controller_type = (controller_type or 'vision').lower()
+    if controller_type not in ('vision', 'pid'):
+        raise ValueError(
+            f"Unknown controller '{controller_type}'; expected vision or pid"
+        )
+    if controller_type == 'pid':
+        if not cfg.DONKEY_GYM:
+            raise ValueError("The simulator CTE PID requires DONKEY_GYM=True")
+        if not cfg.SIM_RECORD_LOCATION:
+            raise ValueError(
+                "The simulator CTE PID requires SIM_RECORD_LOCATION=True"
+            )
+
+    logger.info(f'PID: {os.getpid()}; controller: {controller_type}')
     gan_path = None
     gan_type = None
     noise = ""
@@ -395,7 +428,22 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
     #
     # load and configure model for inference
     #
-    if model_path:
+    if controller_type == 'pid':
+        pid_pilot = SimulatorCTEPID(cfg)
+        V.add(
+            pid_pilot,
+            inputs=['pos/cte'],
+            outputs=['pilot/angle', 'pilot/throttle'],
+            run_condition='run_pilot',
+        )
+        V.add(
+            Lambda(lambda angle, throttle: (angle, throttle)),
+            inputs=['pilot/angle', 'pilot/throttle'],
+            outputs=['control/pilot_angle', 'control/pilot_throttle'],
+            run_condition='run_pilot',
+        )
+
+    elif model_path:
         # If we have a model, create an appropriate Keras part
         
         img_folder = runs_dir + f"/{run_id}/imgs/" if runs_dir else os.path.join(folder_name or ".", "imgs")
@@ -1311,6 +1359,6 @@ if __name__ == '__main__':
         cfg.GYM_CONF.setdefault('start_pos', 0)
         drive(cfg, model_path=args['--model'], use_joystick=args['--js'],
               model_type=model_type, camera_type=camera_type,
-              meta=args['--meta'])
+              meta=args['--meta'], controller_type=args['--controller'])
     elif args['train']:
         print('Use python train.py instead.\n')
