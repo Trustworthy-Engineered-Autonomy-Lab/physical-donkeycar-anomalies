@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Extract trajectory suffixes whose logged frames meet optional conditions.
-
-The default input layout is produced by scripts/run_control_anomaly_trial.py:
-    updated_trials/<anomaly>/<session>/runs/<trial>/log.csv
-
-Examples:
-  # Command-latency trials passing within two Unity units of (0, 1), moving
-  # between 4 and 6 units/s, with a heading from 18 to 36 degrees.
-  python3.11 aggregate_valid_trajectories.py \
-      --anomaly cmd_latency_probability --x 0 --z 1 --radius 2 \
-      --speed-min 4 --speed-max 6 --yaw-min 18 --yaw-max 36 \
-      --frames-after 100 --output-dir valid_latency_trajectories
-
-  # Restrict by one of the 304 predefined random start positions.
-  python3.11 aggregate_valid_trajectories.py --start-pos 28 --start-pos 34
-"""
 
 import argparse
 import csv
