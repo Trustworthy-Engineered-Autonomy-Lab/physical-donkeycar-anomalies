@@ -75,7 +75,7 @@ class SimulatorCTEPID:
 
 
 class AnomalyOnsetGate:
-    """Keep a vehicle-side anomaly off until the car crosses a track node's line.
+    """Keep an anomaly off until the car crosses a track node's line.
 
     The line is the one used by analysis/box_candidate_analysis/extract_box_states.py:
     through the node, perpendicular to the track, and only within MAX_LATERAL of the
@@ -84,11 +84,16 @@ class AnomalyOnsetGate:
     the crossing (frame_before/frame_after) nominal, so the in-box check on the
     interpolated crossing state is not contaminated by the anomaly.
 
+    Steering anomalies read the gate's output in DriveMode. Physics anomalies
+    (friction_scale, drag_force) live in Unity, so on_activate is called once when the
+    gate turns on; it asks the simulator part to send them. extra_info supplies fields
+    (e.g. when that message actually went out) to add to the JSON record.
+
     Writes <run dir>/anomaly_onset.json on shutdown.
     """
     MAX_LATERAL = 1.0  # telemetry units; same as extract_box_states.py
 
-    def __init__(self, node, out_path):
+    def __init__(self, node, out_path, on_activate=None, extra_info=None):
         import numpy as np
         from bike_pid.track import MiniMonacoTrack
         nodes = np.array(MiniMonacoTrack().nodes)
@@ -102,12 +107,17 @@ class AnomalyOnsetGate:
         self.prev_along = None
         self.detected = None     # dict describing the crossing, once seen
         self.active = False
+        self.on_activate = on_activate
+        self.extra_info = extra_info
 
     def run(self, sim_time, pos_x, pos_z):
         loop = self.loop
         self.loop += 1
         if self.detected is not None:
-            self.active = True   # one loop after detection
+            if not self.active:  # one loop after detection
+                self.active = True
+                if self.on_activate is not None:
+                    self.on_activate()
             return True
         if sim_time is None or pos_x is None or pos_z is None:
             return False         # first rows precede simulator telemetry
@@ -130,6 +140,8 @@ class AnomalyOnsetGate:
         record = dict(onset_node=self.node, crossed=self.detected is not None,
                       anomaly_applied=self.active, frames_logged=self.loop)
         record.update(self.detected or {})
+        if self.extra_info is not None:
+            record.update(self.extra_info())
         os.makedirs(os.path.dirname(self.out_path), exist_ok=True)
         with open(self.out_path, 'w') as stream:
             json.dump(record, stream, indent=2)
@@ -180,7 +192,7 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
     blur_kernel = 7
     one_wheel_friction_scale = 1.0
     one_wheel_friction_index = -1
-    onset_node = None  # meta onset_node:<N> delays a vehicle-side anomaly until node N
+    onset_node = None  # meta onset_node:<N> delays the anomaly until the car reaches node N
     anomaly_intensities = {}
 
     # Iterate over the meta list and assign values based on keys
@@ -240,14 +252,17 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
         elif key == "onset_node":
             onset_node = int(value)
 
+    # Anomalies that can be switched on mid-run: DriveMode's steering anomalies,
+    # and the Unity physics anomalies that the simulator part can resend. The rest
+    # are configured once when the run starts.
+    delayed_physics = False
     if onset_node is not None:
-        # Only DriveMode's anomalies can be switched on mid-run; the rest are
-        # configured once in the simulator/gym part when the run starts.
-        gated = {"steering_bias", "steering_gain"}
+        gated = {"steering_bias", "steering_gain", "friction_scale", "drag_force"}
         ungated = set(anomaly_intensities) - gated
         if ungated or not anomaly_intensities:
             raise ValueError(f"onset_node only supports {sorted(gated)}; got "
                              f"{sorted(anomaly_intensities) or 'no anomaly'}")
+        delayed_physics = bool({"friction_scale", "drag_force"} & set(anomaly_intensities))
 
 
     if gan_path and gan_type:
@@ -283,9 +298,9 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
     # if we are using the simulator, set it up
     #
     if env_name:
-        gym = add_simulator(V, cfg, env_name, noise, name, folder_name=folder_name, num_drop = num_drop, brightness_coeff=brightness_coeff, cmd_latency = cmd_latency, mass_scale = mass_scale, cam_pitch = cam_pitch, occlusion_fraction = occlusion_fraction, friction_scale = friction_scale, blur_kernel = blur_kernel, drag_force=drag_force, one_wheel_friction_scale=one_wheel_friction_scale, one_wheel_friction_index=one_wheel_friction_index)
+        gym = add_simulator(V, cfg, env_name, noise, name, folder_name=folder_name, num_drop = num_drop, brightness_coeff=brightness_coeff, cmd_latency = cmd_latency, mass_scale = mass_scale, cam_pitch = cam_pitch, occlusion_fraction = occlusion_fraction, friction_scale = friction_scale, blur_kernel = blur_kernel, drag_force=drag_force, one_wheel_friction_scale=one_wheel_friction_scale, one_wheel_friction_index=one_wheel_friction_index, delayed_physics=delayed_physics)
     else:
-        gym = add_simulator(V, cfg, noise=noise, name=name, folder_name=folder_name, num_drop = num_drop, brightness_coeff=brightness_coeff, cmd_latency = cmd_latency, mass_scale = mass_scale, cam_pitch = cam_pitch, occlusion_fraction = occlusion_fraction, friction_scale = friction_scale, blur_kernel = blur_kernel, drag_force=drag_force, one_wheel_friction_scale=one_wheel_friction_scale, one_wheel_friction_index=one_wheel_friction_index)
+        gym = add_simulator(V, cfg, noise=noise, name=name, folder_name=folder_name, num_drop = num_drop, brightness_coeff=brightness_coeff, cmd_latency = cmd_latency, mass_scale = mass_scale, cam_pitch = cam_pitch, occlusion_fraction = occlusion_fraction, friction_scale = friction_scale, blur_kernel = blur_kernel, drag_force=drag_force, one_wheel_friction_scale=one_wheel_friction_scale, one_wheel_friction_index=one_wheel_friction_index, delayed_physics=delayed_physics)
 
 
     #
@@ -683,11 +698,18 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
                     'pilot/angle', 'pilot/throttle']
     if onset_node is not None:
         run_dir = runs_dir + f'/{run_id}' if runs_dir else os.path.join(folder_name or '.', str(run_id))
-        V.add(AnomalyOnsetGate(onset_node, os.path.join(run_dir, 'anomaly_onset.json')),
+        on_activate = extra_info = None
+        if delayed_physics:
+            if gym is None:
+                raise ValueError("onset_node with friction_scale/drag_force requires DONKEY_GYM=True")
+            on_activate = gym.request_physics_onset
+            extra_info = lambda: dict(gym.physics_onset_info)
+        V.add(AnomalyOnsetGate(onset_node, os.path.join(run_dir, 'anomaly_onset.json'),
+                               on_activate=on_activate, extra_info=extra_info),
               inputs=['sim/time', 'pos/pos_x', 'pos/pos_z'],
               outputs=['anomaly/active'])
         drive_inputs.append('anomaly/active')
-        logger.info(f"Steering anomaly held off until the car crosses node {onset_node}")
+        logger.info(f"Anomaly held off until the car crosses node {onset_node}")
     V.add(DriveMode(cfg.AI_THROTTLE_MULT, steering_offset, steering_gain,
                     inactive_offset=getattr(cfg, 'STEERING_OFFSET', 0.0)),
           inputs=drive_inputs,
@@ -1052,7 +1074,7 @@ def add_user_controller(V, cfg, use_joystick, input_image='ui/image_array'):
     return ctr
 
 
-def add_simulator(V, cfg, env_name = "", noise = "", name = "",folder_name="", num_drop = 0, brightness_coeff = 1.0, cmd_latency=0, mass_scale = 1.0, cam_pitch = 0.0, occlusion_fraction = .4, friction_scale = 1.0, drag_force = 0.0, blur_kernel = 7, one_wheel_friction_scale = 1.0, one_wheel_friction_index = -1):
+def add_simulator(V, cfg, env_name = "", noise = "", name = "",folder_name="", num_drop = 0, brightness_coeff = 1.0, cmd_latency=0, mass_scale = 1.0, cam_pitch = 0.0, occlusion_fraction = .4, friction_scale = 1.0, drag_force = 0.0, blur_kernel = 7, one_wheel_friction_scale = 1.0, one_wheel_friction_index = -1, delayed_physics=False):
     # Donkey gym part will output position information if it is configured
     # TODO: the simulation outputs conflict with imu, odometry, kinematics pose estimation and T265 outputs; make them work together.
     if cfg.DONKEY_GYM:
@@ -1066,7 +1088,7 @@ def add_simulator(V, cfg, env_name = "", noise = "", name = "",folder_name="", n
                            record_velocity=cfg.SIM_RECORD_VELOCITY, record_lidar=cfg.SIM_RECORD_LIDAR,
                         #    record_distance=cfg.SIM_RECORD_DISTANCE
                            record_orientation=cfg.SIM_RECORD_ORIENTATION,
-                           delay=cfg.SIM_ARTIFICIAL_LATENCY, num_drop=num_drop, name=name, folder_name=folder_name, brightness_coeff =brightness_coeff, cmd_latency = cmd_latency, mass_scale = mass_scale, cam_pitch = cam_pitch, occlusion_fraction = occlusion_fraction, friction_scale = friction_scale, drag_force = drag_force, blur_kernel = blur_kernel,  one_wheel_friction_scale = one_wheel_friction_scale, one_wheel_friction_index = one_wheel_friction_index)
+                           delay=cfg.SIM_ARTIFICIAL_LATENCY, num_drop=num_drop, name=name, folder_name=folder_name, brightness_coeff =brightness_coeff, cmd_latency = cmd_latency, mass_scale = mass_scale, cam_pitch = cam_pitch, occlusion_fraction = occlusion_fraction, friction_scale = friction_scale, drag_force = drag_force, blur_kernel = blur_kernel,  one_wheel_friction_scale = one_wheel_friction_scale, one_wheel_friction_index = one_wheel_friction_index, delayed_physics = delayed_physics)
         gym.V = V
         threaded = True
         inputs = ['steering', 'throttle']
