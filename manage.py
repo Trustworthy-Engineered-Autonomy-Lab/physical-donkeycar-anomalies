@@ -74,6 +74,67 @@ class SimulatorCTEPID:
         return self.pid.run(path_follow_cte), self.throttle
 
 
+class AnomalyOnsetGate:
+    """Keep a vehicle-side anomaly off until the car crosses a track node's line.
+
+    The line is the one used by analysis/box_candidate_analysis/extract_box_states.py:
+    through the node, perpendicular to the track, and only within MAX_LATERAL of the
+    node. When a frame first lands on or past the line, the gate latches, and the
+    anomaly is applied from the NEXT loop onward. That keeps both frames that straddle
+    the crossing (frame_before/frame_after) nominal, so the in-box check on the
+    interpolated crossing state is not contaminated by the anomaly.
+
+    Writes <run dir>/anomaly_onset.json on shutdown.
+    """
+    MAX_LATERAL = 1.0  # telemetry units; same as extract_box_states.py
+
+    def __init__(self, node, out_path):
+        import numpy as np
+        from bike_pid.track import MiniMonacoTrack
+        nodes = np.array(MiniMonacoTrack().nodes)
+        self.node, self.n_nodes, self.out_path = int(node), len(nodes), out_path
+        tangent = nodes[(self.node + 1) % len(nodes)] - nodes[self.node - 1]
+        self.tangent = tangent / np.linalg.norm(tangent)
+        self.normal = np.array([-self.tangent[1], self.tangent[0]])
+        self.origin = nodes[self.node]
+        self.nodes = nodes
+        self.loop = 0            # matches RunLogger.frame_id for the same loop
+        self.prev_along = None
+        self.detected = None     # dict describing the crossing, once seen
+        self.active = False
+
+    def run(self, sim_time, pos_x, pos_z):
+        loop = self.loop
+        self.loop += 1
+        if self.detected is not None:
+            self.active = True   # one loop after detection
+            return True
+        if sim_time is None or pos_x is None or pos_z is None:
+            return False         # first rows precede simulator telemetry
+        offset = (float(pos_x) - self.origin[0], float(pos_z) - self.origin[1])
+        along = offset[0] * self.tangent[0] + offset[1] * self.tangent[1]
+        lateral = offset[0] * self.normal[0] + offset[1] * self.normal[1]
+        if (self.prev_along is not None and self.prev_along < 0 <= along
+                and abs(lateral) < self.MAX_LATERAL):
+            self.detected = dict(onset_node=self.node, crossing_frame=loop,
+                                 anomaly_first_frame=loop + 1,
+                                 crossing_sim_time=sim_time,
+                                 crossing_pos_x=float(pos_x), crossing_pos_z=float(pos_z))
+            logger.info(f"Crossed node {self.node} line at frame {loop}; "
+                        f"anomaly on from frame {loop + 1}")
+        self.prev_along = along
+        return False
+
+    def shutdown(self):
+        import json
+        record = dict(onset_node=self.node, crossed=self.detected is not None,
+                      anomaly_applied=self.active, frames_logged=self.loop)
+        record.update(self.detected or {})
+        os.makedirs(os.path.dirname(self.out_path), exist_ok=True)
+        with open(self.out_path, 'w') as stream:
+            json.dump(record, stream, indent=2)
+
+
 def drive(cfg, model_path=None, use_joystick=False, model_type=None,
           camera_type='single', meta=[], folder_name='', log_dir=None,
           run_id=0, anomaly_type='normal', intensity_param=0.0, anomaly_flag=0,
@@ -119,6 +180,7 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
     blur_kernel = 7
     one_wheel_friction_scale = 1.0
     one_wheel_friction_index = -1
+    onset_node = None  # meta onset_node:<N> delays a vehicle-side anomaly until node N
     anomaly_intensities = {}
 
     # Iterate over the meta list and assign values based on keys
@@ -175,6 +237,17 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
         elif key == "one_wheel_friction_index":
             one_wheel_friction_index = int(value)
             anomaly_intensities[key] = one_wheel_friction_index
+        elif key == "onset_node":
+            onset_node = int(value)
+
+    if onset_node is not None:
+        # Only DriveMode's anomalies can be switched on mid-run; the rest are
+        # configured once in the simulator/gym part when the run starts.
+        gated = {"steering_bias", "steering_gain"}
+        ungated = set(anomaly_intensities) - gated
+        if ungated or not anomaly_intensities:
+            raise ValueError(f"onset_node only supports {sorted(gated)}; got "
+                             f"{sorted(anomaly_intensities) or 'no anomaly'}")
 
 
     if gan_path and gan_type:
@@ -606,9 +679,18 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
         steering_offset = steering_bias
     if abs(steering_offset) > 1e-6:
         logger.info(f"Applying steering offset of {steering_offset} (inside DriveMode)")
-    V.add(DriveMode(cfg.AI_THROTTLE_MULT, steering_offset, steering_gain),
-          inputs=['user/mode', 'user/angle', 'user/throttle',
-                  'pilot/angle', 'pilot/throttle'],
+    drive_inputs = ['user/mode', 'user/angle', 'user/throttle',
+                    'pilot/angle', 'pilot/throttle']
+    if onset_node is not None:
+        run_dir = runs_dir + f'/{run_id}' if runs_dir else os.path.join(folder_name or '.', str(run_id))
+        V.add(AnomalyOnsetGate(onset_node, os.path.join(run_dir, 'anomaly_onset.json')),
+              inputs=['sim/time', 'pos/pos_x', 'pos/pos_z'],
+              outputs=['anomaly/active'])
+        drive_inputs.append('anomaly/active')
+        logger.info(f"Steering anomaly held off until the car crosses node {onset_node}")
+    V.add(DriveMode(cfg.AI_THROTTLE_MULT, steering_offset, steering_gain,
+                    inactive_offset=getattr(cfg, 'STEERING_OFFSET', 0.0)),
+          inputs=drive_inputs,
           outputs=['steering', 'throttle'])
     
     # new part for csv output of specific values
@@ -818,18 +900,21 @@ class ToggleRecording:
 
 
 class DriveMode:
-    def __init__(self, ai_throttle_mult=1.0, steering_offset: float = 0.0, steering_gain: float = 1.0):
+    def __init__(self, ai_throttle_mult=1.0, steering_offset: float = 0.0, steering_gain: float = 1.0,
+                 inactive_offset: float = 0.0):
         """
         :param ai_throttle_mult: scale throttle in autopilot mode
         :param steering_offset: additive normalized steering offset applied to final steering (-1..1)
+        :param inactive_offset: offset used instead (with gain 1) while anomaly_active is False
         """
         self.ai_throttle_mult = ai_throttle_mult
         self.steering_offset = steering_offset
         self.steering_gain = steering_gain
+        self.inactive_offset = inactive_offset
 
     def run(self, mode,
             user_steering, user_throttle,
-            pilot_steering, pilot_throttle):
+            pilot_steering, pilot_throttle, anomaly_active=True):
         """
         Main final steering and throttle values based on user mode
         :param mode: 'user'|'local_angle'|'local_pilot'
@@ -852,8 +937,14 @@ class DriveMode:
 
         # apply additive steering offset with clamp
         if steering is not None:
-            s = steering * self.steering_gain
-            s = s + self.steering_offset
+            # anomaly_active is only wired in when an onset gate is used; otherwise
+            # it keeps its default True and DriveMode behaves exactly as before.
+            if anomaly_active is False:
+                gain, offset = 1.0, self.inactive_offset
+            else:
+                gain, offset = self.steering_gain, self.steering_offset
+            s = steering * gain
+            s = s + offset
             if s > 1.0:
                 s = 1.0
             elif s < -1.0:
